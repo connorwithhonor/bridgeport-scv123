@@ -136,11 +136,10 @@ export default async (req, _context) => {
   // Build the GHL upsert payload
   const phone = normalizePhone(phoneRaw);
   const ghlPayload = {
+    // No tags and no name here: upsert REPLACES an existing contact's tags and overwrites
+    // its name (verified on SCOH 2026-09-23). Tags go through /contacts/{id}/tags below.
     locationId,
-    firstName: first_name,
-    lastName:  last_name,
     email,
-    tags,
     customFields,
     source: sourceUrl,
   };
@@ -168,11 +167,31 @@ export default async (req, _context) => {
 
   if (!ghlRes.ok) {
     console.error("bridgeport-submit: GHL upsert returned non-2xx", ghlRes.status, ghlBody);
+    await alertConnor({ first_name, last_name, email, phone, address, timeline }, "CRM write FAILED, not in HonorElevate");
     return jsonRes(502, { ok: false, message: "Could not create contact. Please retry or text 661-263-4801." });
   }
 
-  const contactId = ghlBody?.contact?.id || ghlBody?.id || null;
-  console.log(`bridgeport-submit: ok contactId=${contactId} email=${email} timeline=${timeline}`);
+  const contact = ghlBody?.contact || {};
+  const contactId = contact.id || ghlBody?.id || null;
+  const H = { "Authorization": `Bearer ${token}`, "Version": "2021-07-28", "Content-Type": "application/json", "Accept": "application/json" };
+  let tagged = false;
+  if (contactId) {
+    const cpath = `${GHL_BASE}/contacts/${encodeURIComponent(contactId)}`;
+    const hasName = [contact.firstName, contact.lastName, contact.contactName, contact.name].some((v) => String(v || "").trim());
+    if (!hasName) {
+      await fetch(cpath, { method: "PUT", headers: H, body: JSON.stringify({ firstName: first_name, lastName: last_name }) }).catch(() => {});
+    }
+    // Tag-added triggers fire only on a new tag, so a returning homeowner has the lead tag
+    // taken off first; otherwise their second request would never send the Report Card.
+    if (Array.isArray(contact.tags) && contact.tags.includes("bridgeport-lead")) {
+      await fetch(`${cpath}/tags`, { method: "DELETE", headers: H, body: JSON.stringify({ tags: ["bridgeport-lead"] }) }).catch(() => {});
+    }
+    const tr = await fetch(`${cpath}/tags`, { method: "POST", headers: H, body: JSON.stringify({ tags }) }).catch(() => null);
+    const tb = tr ? await tr.json().catch(() => ({})) : {};
+    tagged = !!(tr && tr.ok && Array.isArray(tb.tags) && tags.every((t) => tb.tags.includes(t)));
+  }
+  console.log(`bridgeport-submit: ok contactId=${contactId} tagged=${tagged} timeline=${timeline}`);
+  await alertConnor({ first_name, last_name, email, phone, address, timeline }, tagged ? "" : "tags FAILED, Report Card workflow may not fire", contactId, locationId);
 
   return jsonRes(200, {
     ok: true,
@@ -180,6 +199,30 @@ export default async (req, _context) => {
     contactId,
   });
 };
+
+// Telegram alert to Connor on every real submission, independent of HonorElevate SMS (the
+// SCOH sender failed A2P on 2026-09-23 and this function sat undeployed 2026-08-12 to 09-24
+// with nobody told). Plain text, 4s timeout, never throws, inert until the env vars are set.
+async function alertConnor(lead, problem, contactId, locationId) {
+  const bot = process.env.TELEGRAM_BOT_TOKEN, chat = process.env.TELEGRAM_CHAT_ID;
+  if (!bot || !chat) return;
+  const text = [
+    `New Bridgeport SELLER lead${problem ? ` (${problem})` : ""}`,
+    `Name: ${lead.first_name} ${lead.last_name}`,
+    lead.phone && `Phone: ${lead.phone}`,
+    `Email: ${lead.email}`,
+    lead.address && `Property: ${lead.address}`,
+    `Timeline: ${lead.timeline}`,
+    contactId && locationId ? `https://app.honorelevate.com/v2/location/${locationId}/contacts/detail/${contactId}` : "",
+  ].filter(Boolean).join("\n");
+  try {
+    await fetch(`https://api.telegram.org/bot${bot}/sendMessage`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chat, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(4000),
+    });
+  } catch { /* never block the homeowner on the alert */ }
+}
 
 export const config = {
   path: "/.netlify/functions/bridgeport-submit",
